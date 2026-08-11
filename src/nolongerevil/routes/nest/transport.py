@@ -186,6 +186,30 @@ def parse_put_body(body: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     if "objects" in body and isinstance(body["objects"], list):
         return session, body["objects"]
 
+    # Convert legacy v3 format:
+    # {"device": {"SERIAL": {...}}, "shared": {"SERIAL": {...}}}
+    if isinstance(body.get("device"), dict) or isinstance(body.get("shared"), dict):
+        objects: list[dict[str, Any]] = []
+
+        for bucket_name in ("device", "shared"):
+            bucket = body.get(bucket_name)
+            if not isinstance(bucket, dict):
+                continue
+
+            for device_serial, value in bucket.items():
+                if isinstance(value, dict):
+                    objects.append(
+                        {
+                            "object_key": f"{bucket_name}.{device_serial}",
+                            "value": value,
+                        }
+                    )
+
+        if objects:
+            logger.info(f"Converted legacy v3 PUT format to {len(objects)} objects")
+            return session, objects
+
+  
     # Parse bucket-keyed format
     objects: list[dict[str, Any]] = []
     metadata_fields = {"object_key", "base_object_revision", "if_object_revision"}
@@ -820,6 +844,13 @@ async def handle_transport_put(request: web.Request) -> web.Response:
     except json.JSONDecodeError:
         return web.json_response({"error": "Invalid JSON"}, status=400)
 
+    # Legacy Gen2 v3 sends top-level device/shared buckets.
+    # We use this flag to preserve the acknowledgement semantics
+    # expected by older nlclient firmware.
+    legacy_v3 = isinstance(body.get("device"), dict) or isinstance(
+        body.get("shared"), dict
+    )
+  
     # Parse body supporting both formats (objects array or bucket-keyed)
     _session, objects = parse_put_body(body)
     if not isinstance(objects, list):
@@ -892,15 +923,23 @@ async def handle_transport_put(request: web.Request) -> web.Response:
             if values_changed
             else (server_obj.object_revision if server_obj else 0)
         )
+      
         # Only bump timestamp when values actually changed. Duplicate PUTs with
         # identical values would advance the server timestamp while the device
         # tracks the older timestamp, causing a spurious full-bucket push on the
         # next subscribe that can override the device's local schedule.
+        # (Fred) or if legacy_v3.  (still experimental)
+        
+        # new_timestamp = (
+        #     int(time.time() * 1000)
+        #     if values_changed
+        #     else (server_obj.object_timestamp if server_obj else int(time.time() * 1000))
+        # )
         new_timestamp = (
             int(time.time() * 1000)
-            if values_changed
+            if values_changed or legacy_v3
             else (server_obj.object_timestamp if server_obj else int(time.time() * 1000))
-        )
+        )  
 
         # Save update
         new_obj = DeviceObject(
@@ -924,6 +963,12 @@ async def handle_transport_put(request: web.Request) -> web.Response:
             "object_timestamp": new_obj.object_timestamp,
             "object_key": new_obj.object_key,
         }
+
+        # (Fred) Legacy Gen2 v3 expects the accepted value echoed back when
+        # the object actually changed. This appears to clear its local
+        # dirty state and acknowledge the write.
+        if legacy_v3 and values_changed:
+            response_obj["value"] = new_obj.value
 
         response_objects.append(response_obj)
 
