@@ -24,6 +24,7 @@ from nolongerevil.services.device_state_service import DeviceStateService
 from nolongerevil.services.sqlmodel_service import SQLModelService
 from nolongerevil.services.subscription_manager import SubscriptionManager
 from nolongerevil.services.weather_service import WeatherService
+from nolongerevil.lib.tolerant_http import TolerantAppRunner
 
 logger = get_logger(__name__)
 
@@ -305,7 +306,16 @@ async def run_server() -> None:
     # aiohttp keepalive_timeout must exceed connection_hold_timeout so the HTTP
     # server doesn't close idle connections before our hold loop finishes.
     keepalive_timeout = int(settings.connection_hold_timeout) + 60
-    proxy_runner = web.AppRunner(proxy_app, keepalive_timeout=keepalive_timeout)
+
+
+    # Gen2/v3 firmware can corrupt a BigGet request target with a raw-space
+    # suffix such as " ._sync".  Use the tolerant runner on the thermostat-facing
+    # server so those requests can reach transport.py and be canonicalized.
+    proxy_runner = TolerantAppRunner(
+        proxy_app,
+        keepalive_timeout=keepalive_timeout,
+    )
+
     control_runner = web.AppRunner(control_app)
 
     await proxy_runner.setup()
@@ -338,8 +348,16 @@ async def run_server() -> None:
         shutdown_event.set()
 
     loop = asyncio.get_event_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, signal_handler)
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, signal_handler)
+    except NotImplementedError:
+        # Windows asyncio does not support add_signal_handler().
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(
+                sig,
+                lambda _sig, _frame: loop.call_soon_threadsafe(signal_handler),
+            )
 
     await shutdown_event.wait()
 

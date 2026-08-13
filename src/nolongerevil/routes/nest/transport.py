@@ -66,6 +66,7 @@ from nolongerevil.services.sqlmodel_service import SQLModelService
 from nolongerevil.services.subscription_manager import SubscriptionManager
 from nolongerevil.utils.fan_timer import preserve_fan_timer_state
 from nolongerevil.utils.structure_assignment import assign_structure_id, derive_structure_id
+from nolongerevil.utils.bucket_key import canonical_object_key
 
 logger = get_logger(__name__)
 
@@ -74,6 +75,64 @@ logger = get_logger(__name__)
 # bucket even if timestamps match, because the device's internal mode may
 # have reset while the cached timestamp persists in flash.
 _structure_sent: set[str] = set()
+
+
+# ============================================================================
+# Legacy Gen2 / v3 client-view tracking
+#
+# Gen2 firmware 4.3.3 subscribes using only bucket names:
+#
+#     {"keys": [{"key": "device.SERIAL"}, ...]}
+#
+# Modern NLE subscriptions also need the revision and timestamp that the
+# thermostat already knows for each bucket.
+#
+# IMPORTANT:
+# This tracks what WE HAVE ACTUALLY TOLD THE THERMOSTAT, not simply whatever
+# the server currently has in its database.
+#
+# Example:
+#   1. We tell Nest shared.X is revision 20.
+#   2. Home Assistant changes shared.X, making the server revision 21.
+#   3. Nest subscribes.
+#
+# Nest still knows revision 20, so we must say "client has revision 20".
+# If we incorrectly used the current server value (21), we would hide the
+# pending update from the thermostat.
+#
+# Structure:
+#   serial -> object_key -> (object_revision, object_timestamp)
+# ============================================================================
+_legacy_v3_client_view: dict[str, dict[str, tuple[int, int]]] = {}
+
+
+def remember_legacy_v3_client_view(
+    serial: str,
+    object_key: str,
+    object_revision: int,
+    object_timestamp: int,
+) -> None:
+    """Remember the newest bucket revision/timestamp actually sent to Gen2."""
+    device_view = _legacy_v3_client_view.setdefault(serial, {})
+
+    previous = device_view.get(object_key)
+    if previous is None:
+        device_view[object_key] = (object_revision, object_timestamp)
+        return
+
+    previous_revision, previous_timestamp = previous
+
+    # Never move our memory backwards if responses arrive out of order.
+    if (
+        object_revision > previous_revision
+        or (
+            object_revision == previous_revision
+            and object_timestamp > previous_timestamp
+        )
+    ):
+        device_view[object_key] = (object_revision, object_timestamp)
+
+
 
 # After sending the first chunk on a subscribe connection, wait this long for
 # additional data before closing.  Must be under the device's 5-second
@@ -186,12 +245,28 @@ def parse_put_body(body: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     if "objects" in body and isinstance(body["objects"], list):
         return session, body["objects"]
 
-    # Convert legacy v3 format:
-    # {"device": {"SERIAL": {...}}, "shared": {"SERIAL": {...}}}
-    if isinstance(body.get("device"), dict) or isinstance(body.get("shared"), dict):
+    # ============================================================================
+    # Legacy Gen2 / v3 PUT compatibility
+    #
+    # Gen2 firmware 4.3.3 sends state grouped by bucket name instead of using
+    # the newer "objects" array:
+    #
+    # {
+    #     "device":   {"SERIAL": {...}},
+    #     "shared":   {"SERIAL": {...}},
+    #     "schedule": {"SERIAL": {...}}
+    # }
+    #
+    # Internally, SelfHosted uses the modern DeviceObject / objects[] format.
+    # Convert the old wire format here at the HTTP boundary so the rest of the
+    # server does not need to care which thermostat protocol version sent it.
+    # ============================================================================
+    legacy_v3_buckets = ("device", "shared", "schedule")
+
+    if any(isinstance(body.get(bucket), dict) for bucket in legacy_v3_buckets):
         objects: list[dict[str, Any]] = []
 
-        for bucket_name in ("device", "shared"):
+        for bucket_name in legacy_v3_buckets:
             bucket = body.get(bucket_name)
             if not isinstance(bucket, dict):
                 continue
@@ -209,7 +284,7 @@ def parse_put_body(body: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
             logger.info(f"Converted legacy v3 PUT format to {len(objects)} objects")
             return session, objects
 
-  
+
     # Parse bucket-keyed format
     objects: list[dict[str, Any]] = []
     metadata_fields = {"object_key", "base_object_revision", "if_object_revision"}
@@ -276,6 +351,14 @@ async def handle_transport_get(request: web.Request) -> web.Response:
     if not serial:
         return web.json_response({"error": "Serial required"}, status=400)
 
+    # Gen2 firmware may send:
+    #
+    #     device.SERIAL ._sync ._sync
+    #
+    # after parsing old-style sync responses.  Resolve that damaged identifier
+    # back to the real thermostat serial before doing any database lookup.
+    serial = canonical_object_key(serial)
+
     state_service: DeviceStateService = request.app["state_service"]
 
     # Ensure device alert dialog exists (matches TypeScript behavior)
@@ -292,6 +375,31 @@ async def handle_transport_get(request: web.Request) -> web.Response:
         }
         for obj in objects
     ]
+
+    # ============================================================================
+    # Legacy Gen2 / v3: remember what this GET is about to tell the thermostat.
+    #
+    # The Gen2 uses this GET during startup/reconnect to learn the server's current
+    # revision/timestamp for each bucket. Its later {"keys": [...]} subscribe does
+    # NOT repeat those numbers, so we have to remember them on its behalf.
+    #
+    # Only do this for the old /v3/ transport path. Modern clients provide their
+    # own revision/timestamp information when subscribing and do not need this
+    # compatibility state.
+    # ============================================================================
+    if "/v3/" in request.path:
+        for response_obj in response_objects:
+            remember_legacy_v3_client_view(
+                serial=serial,
+                object_key=response_obj["object_key"],
+                object_revision=response_obj["object_revision"],
+                object_timestamp=response_obj["object_timestamp"],
+            )
+
+        logger.info(
+            f"Legacy v3 GET: remembered client view for "
+            f"{len(response_objects)} object(s) for {serial}"
+        )
 
     return web.json_response(
         {"objects": response_objects},
@@ -338,6 +446,25 @@ def _contains_temperature_fields(objects: list[DeviceObject]) -> bool:
     return any(obj.value and any(field in obj.value for field in temp_fields) for obj in objects)
 
 
+def _skv_push_headers(obj: DeviceObject) -> dict[str, str]:
+    """Build the headers required for a Gen2/v3 subscribe push.
+
+    Firmware 4.3.3 does not identify a pushed bucket using the modern
+    {"objects": [...]} response body.
+
+    Instead, its subscribe parser reads the bucket identity and sync metadata
+    from three HTTP headers, then treats the response body itself as the raw
+    bucket value.
+
+    Only one bucket can therefore be pushed per v3 response.
+    """
+    return {
+        "X-nl-skv-key": obj.object_key,
+        "X-nl-skv-version": str(obj.object_revision),
+        "X-nl-skv-timestamp": str(obj.object_timestamp),
+    }
+
+
 async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse:
     """Handle POST /nest/transport - subscribe to device updates.
 
@@ -363,8 +490,88 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
     except json.JSONDecodeError:
         return web.json_response({"error": "Invalid JSON"}, status=400)
 
-    # Parse body supporting both formats (named fields or objects array)
-    session, chunked, objects = parse_subscribe_body(body)
+
+    # ============================================================================
+    # Legacy Gen2 / v3 subscribe compatibility
+    #
+    # Gen2 firmware 4.3.3 subscribes using:
+    #
+    #     {
+    #         "keys": [
+    #             {"key": "device.SERIAL"},
+    #             {"key": "shared.SERIAL"},
+    #             {"key": "schedule.SERIAL"}
+    #         ]
+    #     }
+    #
+    # Modern SelfHosted expects:
+    #
+    #     {
+    #         "chunked": true,
+    #         "objects": [
+    #             {
+    #                 "object_key": "device.SERIAL",
+    #                 "object_revision": N,
+    #                 "object_timestamp": T
+    #             },
+    #             ...
+    #         ]
+    #     }
+    #
+    # The old request does not include revision/timestamp metadata, so recover
+    # those values from our client-view notebook.  These are the versions we
+    # actually told the thermostat about in earlier GET/PUT responses.
+    # ============================================================================
+    legacy_v3_subscribe = isinstance(body.get("keys"), list)
+
+    if legacy_v3_subscribe:
+        device_view = _legacy_v3_client_view.get(serial, {})
+        objects: list[dict[str, Any]] = []
+
+        for key_entry in body["keys"]:
+            if not isinstance(key_entry, dict):
+                continue
+
+            object_key = key_entry.get("key")
+            if not isinstance(object_key, str):
+                continue
+
+            # Gen2 may echo a corrupted key such as:
+            #     device.SERIAL ._sync ._sync
+            # Normalize it before using it for subscription state lookup.
+            object_key = canonical_object_key(object_key)
+
+            object_revision, object_timestamp = device_view.get(
+                object_key,
+                (0, 0),
+            )
+
+            objects.append(
+                {
+                    "object_key": object_key,
+                    "object_revision": object_revision,
+                    "object_timestamp": object_timestamp,
+                }
+            )
+
+        # The Gen2's old wire format does not say "chunked", but this request
+        # represents the same long-poll behavior as modern chunked subscriptions.
+        chunked = True
+
+        # Gen2 supplies its session identifier in the HTTP header rather than
+        # inside the JSON body.
+        session = request.headers.get("X-nl-session-id", "")
+
+        logger.info(
+            f"Legacy v3 subscribe: translated {len(body['keys'])} key(s) "
+            f"into {len(objects)} modern subscription object(s) for {serial}"
+        )
+
+    else:
+        # Normal modern NLE clients already speak the objects[] subscription
+        # dialect, so leave their existing parsing behavior untouched.
+        session, chunked, objects = parse_subscribe_body(body)
+
     if not session:
         session = f"session_{serial}_{int(time.time() * 1000)}"
     weave_device_id = extract_weave_device_id(request)
@@ -622,18 +829,23 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
                     (o for o in processed_client_objects if o.get("object_key") == structure_key),
                     None,
                 )
-                client_struct_ts = (
-                    client_structure.get("object_timestamp", 0) if client_structure else 0
-                )
 
-                first_time = serial not in _structure_sent
-                if client_struct_ts < structure_obj.object_timestamp or first_time:
-                    _structure_sent.add(serial)
-                    outdated_objects.append(structure_obj)
-                    logger.debug(
-                        f"Including structure bucket {structure_key} for paired device {serial}"
-                        f"{' (first connect)' if first_time else ''}"
-                    )
+                # Gen2/v3 does not list structure.* in its subscribe request.
+                #
+                # Do NOT manufacture a structure push when the client never asked for that
+                # bucket. Doing so turns every otherwise-idle v3 subscribe into an immediate
+                # response and can recreate the reconnect loop we just eliminated.
+                if client_structure is not None:
+                    client_struct_ts = client_structure.get("object_timestamp", 0)
+                    first_time = serial not in _structure_sent
+
+                    if client_struct_ts < structure_obj.object_timestamp or first_time:
+                        _structure_sent.add(serial)
+                        outdated_objects.append(structure_obj)
+                        logger.debug(
+                            f"Including default structure bucket for unclaimed device {serial}"
+                            f"{' (first connect)' if first_time else ''}"
+                        )
 
     # Include default structure bucket for unclaimed devices (enables away mode)
     if storage:
@@ -696,6 +908,31 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
     # 6. On timeout: close connection without body (no tickle)
     # =========================================================================
 
+
+
+    # =========================================================================
+    # Legacy Gen2 / v3 SKV push
+    #
+    # Modern NLE can send multiple updated objects inside:
+    #
+    #     {"objects": [...]}
+    #
+    # Gen2 firmware 4.3.3 cannot. Its subscribe parser expects one bucket per
+    # response, identified by X-nl-skv-* headers, with the bare bucket value
+    # as the response body.
+    #
+    # These headers MUST be chosen before response.prepare(), because aiohttp
+    # sends the HTTP headers at prepare() time.
+    # =========================================================================
+    is_v3 = request.match_info.get("version") == "v3"
+
+    skv_push = (
+        next((obj for obj in outdated_objects if obj.value), None)
+        if is_v3
+        else None
+    )
+
+
     # Determine if we should disable defer window (pushing temp changes)
     # Must check BEFORE response.prepare() since headers are sent there
     include_disable_defer = bool(outdated_objects) and _contains_temperature_fields(
@@ -713,6 +950,9 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
     if include_disable_defer:
         response_headers["X-nl-disable-defer-window"] = str(settings.disable_defer_window)
 
+    if skv_push is not None:
+        response_headers.update(_skv_push_headers(skv_push))
+
     response = web.StreamResponse(status=200, headers=response_headers)
 
     # Send headers immediately - device can now sleep
@@ -722,11 +962,50 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
         f"(disable_defer={include_disable_defer})"
     )
 
-    # If we have outdated objects, send them immediately
-    if outdated_objects:
-        formatted_objs = [format_object_for_response(obj) for obj in outdated_objects]
-        logger.debug(f"Sending {len(outdated_objects)} outdated object(s) immediately for {serial}")
-        body_data = json.dumps({"objects": formatted_objs}).encode("utf-8")
+    # -------------------------------------------------------------------------
+    # Gen2/v3 immediate push
+    #
+    # Bucket identity lives in the X-nl-skv-* headers we already sent above.
+    # The body is ONLY the raw bucket value.
+    #
+    # Remember the exact version/timestamp sent so the next keys-only Gen2
+    # subscribe knows that this particular bucket is already synchronized.
+    # -------------------------------------------------------------------------
+    if skv_push is not None:
+        logger.info(
+            f"Legacy v3 SKV push: {skv_push.object_key} "
+            f"v{skv_push.object_revision} to {serial}"
+        )
+
+        remember_legacy_v3_client_view(
+            serial=serial,
+            object_key=skv_push.object_key,
+            object_revision=skv_push.object_revision,
+            object_timestamp=skv_push.object_timestamp,
+        )
+
+        await response.write(
+            json.dumps(skv_push.value).encode("utf-8")
+        )
+        await response.write_eof()
+        return response
+
+    # Modern clients retain the normal {"objects": [...]} response format.
+    if not is_v3 and outdated_objects:
+        formatted_objs = [
+            format_object_for_response(obj)
+            for obj in outdated_objects
+        ]
+
+        logger.debug(
+            f"Sending {len(outdated_objects)} outdated object(s) "
+            f"immediately for {serial}"
+        )
+
+        body_data = json.dumps(
+            {"objects": formatted_objs}
+        ).encode("utf-8")
+
         await response.write(body_data)
         await response.write_eof()
         return response
@@ -760,6 +1039,36 @@ async def handle_transport_subscribe(request: web.Request) -> web.StreamResponse
                 notify_queue.get(),
                 timeout=settings.connection_hold_timeout,
             )
+
+            # Gen2/v3 cannot accept a normal modern {"objects": [...]} push on
+            # an already-open subscription.
+            #
+            # Its X-nl-skv-* bucket-identification headers had to be sent when
+            # response.prepare() originally opened this connection, before we
+            # knew which bucket would later change.
+            #
+            # So when new server-side data becomes available, close this
+            # subscription instead. The Gen2 immediately resubscribes, and on
+            # that fresh request we can send the changed bucket using the proper
+            # SKV headers plus bare-value body.
+            if is_v3:
+                logger.info(
+                    f"Subscription {subscription.id}: update ready for {serial}; "
+                    "closing so Gen2 can resubscribe for SKV push"
+                )
+
+                # Do not buffer this modern-format notification for replay.
+                # The server's newer timestamp will cause the changed bucket to
+                # be detected again on the next subscribe.
+                changed_objects = None
+
+                try:
+                    await response.write_eof()
+                except (ConnectionResetError, ConnectionError):
+                    pass
+
+                return response
+
             # Real data arrived - send it to wake the device
             body_bytes = json.dumps({"objects": changed_objects}).encode("utf-8")
             await response.write(body_bytes)
@@ -847,16 +1156,29 @@ async def handle_transport_put(request: web.Request) -> web.Response:
     # Legacy Gen2 v3 sends top-level device/shared buckets.
     # We use this flag to preserve the acknowledgement semantics
     # expected by older nlclient firmware.
-    legacy_v3 = isinstance(body.get("device"), dict) or isinstance(
-        body.get("shared"), dict
+    # Gen2/v3 uses named top-level buckets rather than an "objects" array.
+    legacy_v3 = any(
+        isinstance(body.get(bucket), dict)
+        for bucket in ("device", "shared", "schedule")
     )
-  
+
     # Parse body supporting both formats (objects array or bucket-keyed)
     _session, objects = parse_put_body(body)
     if not isinstance(objects, list):
         return web.Response(text="Invalid request: objects array required", status=400)
 
+    # Strip any Gen2 firmware corruption suffix before storing or looking up
+    # buckets.  Otherwise strings such as "device.SERIAL ._sync" would become
+    # entirely new phantom objects in our database.
+    for obj in objects:
+        object_key = obj.get("object_key")
+
+        if isinstance(object_key, str):
+            obj["object_key"] = canonical_object_key(object_key)
+
+
     state_service: DeviceStateService = request.app["state_service"]
+    subscription_manager: SubscriptionManager = request.app["subscription_manager"]
 
     weave_device_id = extract_weave_device_id(request)
     response_objects: list[dict[str, Any]] = []
@@ -923,23 +1245,21 @@ async def handle_transport_put(request: web.Request) -> web.Response:
             if values_changed
             else (server_obj.object_revision if server_obj else 0)
         )
-      
-        # Only bump timestamp when values actually changed. Duplicate PUTs with
-        # identical values would advance the server timestamp while the device
-        # tracks the older timestamp, causing a spurious full-bucket push on the
-        # next subscribe that can override the device's local schedule.
-        # (Fred) or if legacy_v3.  (still experimental)
-        
-        # new_timestamp = (
-        #     int(time.time() * 1000)
-        #     if values_changed
-        #     else (server_obj.object_timestamp if server_obj else int(time.time() * 1000))
-        # )
+
+        # Only advance the timestamp when the stored value actually changes.
+        #
+        # The Gen2 compatibility layer tracks the exact revision/timestamp that we
+        # have told the thermostat, so legacy v3 does not need artificial timestamp
+        # bumps on duplicate PUTs.
         new_timestamp = (
             int(time.time() * 1000)
-            if values_changed or legacy_v3
-            else (server_obj.object_timestamp if server_obj else int(time.time() * 1000))
-        )  
+            if values_changed
+            else (
+                server_obj.object_timestamp
+                if server_obj
+                else int(time.time() * 1000)
+            )
+        )
 
         # Save update
         new_obj = DeviceObject(
@@ -964,12 +1284,14 @@ async def handle_transport_put(request: web.Request) -> web.Response:
             "object_key": new_obj.object_key,
         }
 
-        # (Fred) Legacy Gen2 v3 expects the accepted value echoed back when
-        # the object actually changed. This appears to clear its local
-        # dirty state and acknowledge the write.
+        # Gen2/v3 expects the accepted value echoed when a bucket actually changed.
+        # Duplicate PUTs omit "value"; the revision/timestamp sync metadata still
+        # acknowledges the bucket.
         if legacy_v3 and values_changed:
             response_obj["value"] = new_obj.value
 
+        # Every processed bucket must appear in the response, for both modern
+        # clients and legacy v3 clients.
         response_objects.append(response_obj)
 
     # Sync user state if device object changed
@@ -978,6 +1300,51 @@ async def handle_transport_put(request: web.Request) -> web.Response:
         if device_owner:
             await state_service.storage.update_user_away_status(device_owner.user_id)
             await state_service.storage.sync_user_weather_from_device(device_owner.user_id)
+
+
+
+    # ============================================================================
+    # Legacy Gen2 / v3 client-view tracking
+    #
+    # The Gen2's later subscribe request contains only bucket names:
+    #
+    #     {"keys": [{"key": "device.SERIAL"}, ...]}
+    #
+    # It does NOT tell us which revision/timestamp it currently knows.
+    #
+    # A PUT response can advance the revision/timestamp known by the thermostat,
+    # so remember the metadata we are returning here.  We will use this stored
+    # client view when translating the Gen2's later subscribe request into the
+    # modern NLE objects[] form.
+    #
+    # Keep this separate from the server's current database state.  Home
+    # Assistant may change a bucket after this response, in which case the server
+    # can be newer than what the thermostat actually knows.
+    # ============================================================================
+    if legacy_v3:
+        for response_obj in response_objects:
+            object_key = response_obj.get("object_key")
+            object_revision = response_obj.get("object_revision")
+            object_timestamp = response_obj.get("object_timestamp")
+
+            if (
+                isinstance(object_key, str)
+                and isinstance(object_revision, int)
+                and isinstance(object_timestamp, int)
+            ):
+                remember_legacy_v3_client_view(
+                    serial=serial,
+                    object_key=object_key,
+                    object_revision=object_revision,
+                    object_timestamp=object_timestamp,
+                )
+
+        logger.info(
+            f"Legacy v3 PUT: remembered client view for "
+            f"{len(response_objects)} object(s) for {serial}"
+        )
+
+
 
     # NOTE: Previously notified long-poll subscribers here with the full merged
     # bucket after every PUT.  This was always redundant (the device already
@@ -993,6 +1360,70 @@ async def handle_transport_put(request: web.Request) -> web.Response:
     # path already handles pushing newer server data via timestamp comparison,
     # which is the correct mechanism.  Removed 2026-02-09.
 
+    # ============================================================================
+    # Legacy Gen2 / v3 PUT response compatibility
+    #
+    # Display-2.14 / firmware 4.3.3 does NOT expect the modern:
+    #
+    #     {"objects": [...]}
+    #
+    # response, and it also does NOT expect:
+    #
+    #     {"device": {"SERIAL": {...}}}
+    #
+    # despite using that nested shape for requests.
+    #
+    # Its PUT-response parser looks up buckets using the FULL bucket key at the
+    # top level:
+    #
+    #     {
+    #         "device.SERIAL": {...},
+    #         "shared.SERIAL": {...}
+    #     }
+    #
+    # The firmware also byte-scans each bucket response for the literal strings
+    # "$version" and "$timestamp".  Those fields must exist, but putting them at
+    # the bucket object's top level triggers a separate old-firmware key
+    # corruption bug.  Therefore keep them safely underneath "_sync".
+    #
+    # This slightly bizarre shape comes from the working Gen2 4.3.3 reference
+    # implementation and its firmware-specific tests.
+    # ============================================================================
+    if legacy_v3:
+        legacy_response: dict[str, dict[str, Any]] = {}
+
+        for response_obj in response_objects:
+            object_key = response_obj.get("object_key")
+
+            if not isinstance(object_key, str):
+                continue
+
+            object_key = canonical_object_key(object_key)
+
+            bucket_response: dict[str, Any] = {
+                "_sync": {
+                    "$version": response_obj.get("object_revision"),
+                    "$timestamp": response_obj.get("object_timestamp"),
+                }
+            }
+
+            # Only changed buckets contain a value field.
+            if "value" in response_obj:
+                bucket_response["value"] = response_obj["value"]
+
+            legacy_response[object_key] = bucket_response
+
+        logger.info(
+            "Legacy v3 PUT response body:\n%s",
+            json.dumps(legacy_response, indent=2),
+        )
+
+        return web.json_response(
+            legacy_response,
+            headers=_make_response_headers(),
+        )
+
+    # Modern clients keep the normal NLE response format.
     return web.json_response(
         {"objects": response_objects},
         headers=_make_response_headers(),
