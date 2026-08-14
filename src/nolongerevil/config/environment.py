@@ -51,10 +51,22 @@ class Settings(BaseSettings):
         description="Pairing code expiration time in seconds",
     )
 
-    # Weather configuration
+    # Weather/location configuration
     weather_cache_ttl_ms: int = Field(
         default=600000,
         description="Weather cache duration in milliseconds",
+    )
+    postal_code: str = Field(
+        default="",
+        description="Authoritative postal/ZIP code for local Nest weather requests",
+    )
+    country_code: str = Field(
+        default="",
+        description="Authoritative two-letter country code for local Nest weather requests",
+    )
+    time_zone: str = Field(
+        default="",
+        description="Authoritative IANA timezone returned to legacy Nest thermostats",
     )
 
     # Subscription configuration
@@ -110,7 +122,7 @@ class Settings(BaseSettings):
     )
     device_logs_dir: str = Field(
         default="./data/device-logs",
-        description="Directory for device log files",
+        description="Directory for device logs",
     )
 
     # Database configuration
@@ -192,7 +204,7 @@ class Settings(BaseSettings):
         return Path(self.sqlite3_db_path).parent
 
     def ensure_data_dir(self) -> None:
-        """Ensure the data directory exists."""
+        """Ensure data directory exists."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
         if self.debug_logging:
             Path(self.debug_logs_dir).mkdir(parents=True, exist_ok=True)
