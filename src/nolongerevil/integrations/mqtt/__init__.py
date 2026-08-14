@@ -1,5 +1,5 @@
 """MQTT integration module."""
 
-from .mqtt_integration import MqttIntegration
+from .schedule_mqtt_integration import ScheduleMqttIntegration as MqttIntegration
 
 __all__ = ["MqttIntegration"]
